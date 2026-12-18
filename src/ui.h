@@ -1,0 +1,601 @@
+// GGLoader UI v2: меню модів, яке з'являється на паузі гри (uGUI через il2cpp).
+// Поза паузою інтерфейс повністю вимкнений і коштує один виклик Time.timeScale за кадр.
+#pragma once
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <unordered_map>
+
+struct Mod {
+    std::string name, version, author, desc;
+    void (*update)();
+    bool enabled;
+    bool locked = false;   // PC .dll-мод: показується, але ввімкнути не можна
+};
+static std::vector<Mod> mods;
+static std::string modsPath;
+static void save_state();  // modloader.cpp: запам'ятовує вимкнені моди
+
+static void* (*object_new)(void*);
+static void* (*resolve_icall)(const char*);
+static void* (*class_get_type)(void*);
+static void* (*type_get_object)(void*);
+static uintptr_t (*gchandle_new)(void*, bool);
+static void* (*array_new)(void*, uintptr_t);
+
+namespace ui {
+
+static const int PER_PAGE = 4;
+struct Rect { float x, y, w, h; };
+struct Node {
+    void *go = nullptr, *rt = nullptr, *img = nullptr, *cg = nullptr;
+    float alpha = -1, x = -1e9f, y = -1e9f;
+    bool on = true;
+};
+struct Row {
+    Node card, track, knob;
+    void *stripe = nullptr, *head = nullptr, *sub = nullptr;
+    float tog = 0, y = 0;
+    Rect hit{};
+};
+
+// ---------- палітра ----------
+static const unsigned C_PANEL = 0x12151CF8, C_CARD = 0x1B202BFF, C_ACCENT = 0x2DD4BFFF,
+    C_TEXT = 0xF1F4F9FF, C_DIM = 0x8E97AAFF, C_BTN = 0x262B38FF, C_INK = 0x0B1014FF,
+    C_TRACK_OFF = 0x373E4DFF, C_TRACK_ON = 0x14B8A6FF, C_KNOB_OFF = 0x9AA3B5FF, C_KNOB_ON = 0xFFFFFFFF,
+    C_STRIPE_OFF = 0x373E4DFF, C_STRIPE_ON = 0x2DD4BFFF;
+
+// ---------- стан ----------
+static bool failed, ready, paused, isOpen, shown, noPauseInfo, roundOk, spriteOk;
+static float s = 1, W, H;
+static int page;
+static float btnT, panT, rowsT = 99;
+
+static void *font, *roundTex;
+static void *kGO, *kTransform, *kRect, *kImage, *kText, *kGraphic, *kCG;
+static const void *mPos, *mSize, *mAnchMin, *mAnchMax, *mPivot, *mColor, *mActive, *mText, *mAlpha,
+    *mSprite, *mType;
+static void (*fAlpha)(void*, float);
+static float (*fTimeScale)();
+static bool (*fMouseDown)(int);
+static const void *mTimeScale, *mMouseDown, *mMousePos;
+
+static Node root, dim, btn, panelRoot, pager, emptyBox;
+static Row rows[PER_PAGE];
+static void *subTitle, *pageText;
+static Rect btnHit, panelHit, closeHit, prevHit, nextHit;
+static float btnX, btnY, panX, panY;
+
+// ---------- il2cpp: класи й методи (все кешується) ----------
+static void* image(const char* dll) {
+    static std::unordered_map<std::string, void*> imgs;
+    if (imgs.empty()) {
+        size_t n = 0;
+        const void** list = domain_get_assemblies(domain_get(), &n);
+        for (size_t i = 0; i < n; i++) {
+            void* img = assembly_get_image(list[i]);
+            imgs[image_get_name(img)] = img;
+        }
+    }
+    auto it = imgs.find(dll);
+    return it == imgs.end() ? nullptr : it->second;
+}
+static void* klass(const char* dll, const char* ns, const char* name) {
+    void* img = image(dll);
+    return img ? class_from_name(img, ns, name) : nullptr;
+}
+static void* core(const char* n) { return klass("UnityEngine.CoreModule.dll", "UnityEngine", n); }
+static void* uik(const char* n) { return klass("UnityEngine.UI.dll", "UnityEngine.UI", n); }
+static const void* meth(void* k, const char* name, int argc) { return k ? class_get_method(k, name, argc) : nullptr; }
+
+// обов'язковий виклик: якщо методу немає, інтерфейс вимикається
+static void* call(void* k, const char* name, int argc, void* obj, void** args = nullptr) {
+    const void* m = meth(k, name, argc);
+    if (!m) { LOG("ui: missing %s", name); failed = true; return nullptr; }
+    return invoke(m, obj, args);
+}
+// необов'язковий: просто повертає nullptr
+static void* soft(void* k, const char* name, int argc, void* obj, void** args = nullptr) {
+    const void* m = meth(k, name, argc);
+    return m ? invoke(m, obj, args) : nullptr;
+}
+template <class T> static T value(void* boxed) { return boxed ? *(T*)((char*)boxed + 16) : T(); }
+static void* keep(void* o) { if (o) gchandle_new(o, false); return o; }
+static void* typeOf(void* k) { return k ? type_get_object(class_get_type(k)) : nullptr; }
+
+static void set(void* k, const char* name, void* obj, void* arg) { void* a[] = { arg }; call(k, name, 1, obj, a); }
+static void setInt(void* k, const char* name, void* obj, int v) { set(k, name, obj, &v); }
+static void vec2(const void* m, void* rt, float x, float y) { float v[2] = { x, y }; void* a[] = { v }; invoke(m, rt, a); }
+
+// ---------- анімація ----------
+static float clamp01(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+static float easeOut(float t) { t = 1 - clamp01(t); return 1 - t * t * t; }
+static float easeBack(float t) { t = clamp01(t) - 1; const float c = 1.70158f; return 1 + (c + 1) * t * t * t + c * t * t; }
+static float easeInOut(float t) { t = clamp01(t); return t * t * (3 - 2 * t); }
+static float approach(float v, float goal, float step) { return v < goal ? fminf(goal, v + step) : fmaxf(goal, v - step); }
+static unsigned mix(unsigned a, unsigned b, float t) {
+    unsigned out = 0;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        float ca = (a >> sh) & 255, cb = (b >> sh) & 255;
+        out |= (unsigned)(ca + (cb - ca) * t + 0.5f) << sh;
+    }
+    return out;
+}
+
+// ---------- примітиви ----------
+static void paint(void* graphic, unsigned rgba) {
+    float c[4] = { (rgba >> 24) / 255.f, ((rgba >> 16) & 255) / 255.f, ((rgba >> 8) & 255) / 255.f, (rgba & 255) / 255.f };
+    void* a[] = { c };
+    invoke(mColor, graphic, a);
+}
+static void setText(void* text, const std::string& v) { void* a[] = { string_new(v.c_str()) }; invoke(mText, text, a); }
+static void setActive(Node& n, bool v) {
+    if (n.on == v) return;
+    n.on = v;
+    void* a[] = { &v };
+    invoke(mActive, n.go, a);
+}
+static void setPos(Node& n, float x, float y) {
+    if (fabsf(n.x - x) < 0.25f && fabsf(n.y - y) < 0.25f) return;
+    n.x = x; n.y = y;
+    vec2(mPos, n.rt, x, y);
+}
+static void setAlpha(Node& n, float a) {
+    if (!n.cg) return;
+    a = clamp01(a);
+    if (fabsf(a - n.alpha) < 0.004f) return;
+    n.alpha = a;
+    if (fAlpha) fAlpha(n.cg, a);
+    else if (mAlpha) { void* v[] = { &a }; invoke(mAlpha, n.cg, v); }
+}
+
+static void* gameObject(const char* name) {
+    if (!kGO) { failed = true; return nullptr; }
+    void* go = keep(object_new(kGO));
+    set(kGO, ".ctor", go, string_new(name));
+    return go;
+}
+static void* addTo(void* go, void* k, bool must = true) {
+    if (!k) { if (must) failed = true; return nullptr; }
+    void* a[] = { typeOf(k) };
+    return keep(must ? call(kGO, "AddComponent", 1, go, a) : soft(kGO, "AddComponent", 1, go, a));
+}
+static void attach(Node& n, Node& parent, Rect r) {
+    n.rt = call(kGO, "get_transform", 0, n.go);
+    bool stay = false;
+    void* a[] = { parent.rt, &stay };
+    call(kTransform, "SetParent", 2, n.rt, a);
+    vec2(mAnchMin, n.rt, 0, 0);
+    vec2(mAnchMax, n.rt, 0, 0);
+    vec2(mPivot, n.rt, 0, 0);
+    vec2(mSize, n.rt, r.w, r.h);
+    vec2(mPos, n.rt, r.x, r.y);
+    n.x = r.x; n.y = r.y;
+}
+
+// ---------- заокруглені кути: одна текстура 9-slice, різні радіуси через pixelsPerUnit ----------
+static const int TR = 24;   // радіус кута в текстурі
+static std::unordered_map<int, void*> sprites;
+
+static void* makeTexture() {
+    void* kT = core("Texture2D");
+    const void* ctor = meth(kT, ".ctor", 2);
+    if (!ctor) return nullptr;
+    const int T = TR * 2 + 4;
+    std::vector<uint8_t> px(T * T * 4, 255);
+    for (int y = 0; y < T; y++)
+        for (int x = 0; x < T; x++) {
+            float fx = x + .5f, fy = y + .5f;
+            float dx = fmaxf(fmaxf(TR - fx, fx - (T - TR)), 0.f), dy = fmaxf(fmaxf(TR - fy, fy - (T - TR)), 0.f);
+            float a = clamp01(TR - sqrtf(dx * dx + dy * dy) + .5f);
+            px[(y * T + x) * 4 + 3] = (uint8_t)(a * 255.f + .5f);
+        }
+    void* tex = keep(object_new(kT));
+    int w = T, h = T;
+    void* ca[] = { &w, &h };
+    invoke(ctor, tex, ca);
+    bool filled = false;
+    void* k32 = core("Color32");
+    const void* set32 = meth(kT, "SetPixels32", 1);
+    if (array_new && k32 && set32) {
+        void* arr = array_new(k32, T * T);
+        if (arr) {
+            memcpy((char*)arr + 32, px.data(), px.size());
+            void* a[] = { arr };
+            invoke(set32, tex, a);
+            filled = true;
+        }
+    }
+    if (!filled) {
+        const void* setPx = meth(kT, "SetPixel", 3);
+        if (!setPx) return nullptr;
+        for (int y = 0; y < T; y++)
+            for (int x = 0; x < T; x++) {
+                float c[4] = { 1, 1, 1, px[(y * T + x) * 4 + 3] / 255.f };
+                void* a[] = { &x, &y, c };
+                invoke(setPx, tex, a);
+            }
+    }
+    if (const void* ap = meth(kT, "Apply", 0)) invoke(ap, tex, nullptr);
+    else {
+        bool t = true, f = false;
+        void* a[] = { &t, &f };
+        soft(kT, "Apply", 2, tex, a);
+    }
+    int clampMode = 1;
+    void* wa[] = { &clampMode };
+    soft(core("Texture"), "set_wrapMode", 1, tex, wa);
+    return tex;
+}
+
+static void* sprite(float r) {
+    int key = (int)lrintf(r);
+    if (key < 2 || !roundTex) return nullptr;
+    auto it = sprites.find(key);
+    if (it != sprites.end()) return it->second;
+    const int T = TR * 2 + 4;
+    float rect[4] = { 0, 0, (float)T, (float)T }, pivot[2] = { .5f, .5f };
+    float ppu = 100.f * TR / key, border[4] = { (float)TR, (float)TR, (float)TR, (float)TR };
+    unsigned extrude = 0;
+    int meshType = 0;   // FullRect
+    void* a[] = { roundTex, rect, pivot, &ppu, &extrude, &meshType, border };
+    void* sp = keep(soft(core("Sprite"), "Create", 7, nullptr, a));
+    if (sp) spriteOk = true;
+    sprites[key] = sp;
+    return sp;
+}
+static void rounded(void* img, float r) {
+    if (!roundOk) return;
+    void* sp = sprite(r);
+    if (!sp) return;
+    int sliced = 1;
+    void* a1[] = { sp };
+    void* a2[] = { &sliced };
+    invoke(mSprite, img, a1);
+    invoke(mType, img, a2);
+}
+
+static Node box(Node& parent, Rect r, unsigned color, float radius = 0) {
+    Node n;
+    n.go = gameObject("b");
+    n.img = addTo(n.go, kImage);
+    attach(n, parent, r);
+    paint(n.img, color);
+    if (radius > 0) rounded(n.img, radius);
+    return n;
+}
+static void* label(Node& parent, Rect r, const std::string& v, int size, int align, unsigned color = C_TEXT) {
+    Node n;
+    n.go = gameObject("t");
+    void* t = addTo(n.go, kText);
+    attach(n, parent, r);
+    set(kText, "set_font", t, font);
+    setInt(kText, "set_fontSize", t, (int)(size * s));
+    setInt(kText, "set_alignment", t, align);
+    bool off = false;
+    void* a[] = { &off };
+    soft(kGraphic, "set_raycastTarget", 1, t, a);   // підписи не перехоплюють дотики
+    paint(t, color);
+    setText(t, v);
+    return t;
+}
+
+static void* find_font() {
+    void* k = klass("UnityEngine.TextRenderingModule.dll", "UnityEngine", "Font");
+    void* a[] = { typeOf(k), string_new("LegacyRuntime.ttf") };
+    void* f = call(core("Resources"), "GetBuiltinResource", 2, nullptr, a);
+    if (f) return keep(f);
+    // запасний варіант: будь-який шрифт, який уже є в грі
+    void* b[] = { typeOf(k) };
+    void* arr = call(core("Resources"), "FindObjectsOfTypeAll", 1, nullptr, b);
+    if (!arr || !*(size_t*)((char*)arr + 24)) return nullptr;
+    failed = false;
+    return keep(*(void**)((char*)arr + 32));
+}
+
+// ---------- вміст ----------
+static int pageCount() { return mods.empty() ? 1 : ((int)mods.size() + PER_PAGE - 1) / PER_PAGE; }
+
+static void applyToggle(Row& r) {
+    float e = easeInOut(r.tog);
+    paint(r.track.img, mix(C_TRACK_OFF, C_TRACK_ON, e));
+    paint(r.knob.img, mix(C_KNOB_OFF, C_KNOB_ON, e));
+    paint(r.stripe, mix(C_STRIPE_OFF, C_STRIPE_ON, e));
+    setPos(r.knob, (4 + 30 * e) * s, 4 * s);
+}
+
+static void refresh(bool snap) {
+    int pages = pageCount();
+    page = ((page % pages) + pages) % pages;
+    int act = 0;
+    for (auto& m : mods) if (m.enabled) act++;
+    setText(subTitle, std::to_string(mods.size()) + " installed  \xC2\xB7  " + std::to_string(act) + " active");
+    for (int i = 0; i < PER_PAGE; i++) {
+        size_t n = (size_t)page * PER_PAGE + i;
+        Row& r = rows[i];
+        setActive(r.card, n < mods.size());
+        if (n >= mods.size()) continue;
+        Mod& m = mods[n];
+        std::string head = "<b>" + m.name + "</b>";
+        if (m.locked) head += "  <color=#F59E0B>PC</color>";
+        else if (!m.version.empty()) head += "  <color=#5EEAD4>" + std::string(isdigit((unsigned char)m.version[0]) ? "v" : "") + m.version + "</color>";
+        std::string sub;
+        if (!m.author.empty()) sub += "<color=#8E97AA>by " + m.author + "</color>\n";
+        sub += "<color=#B4BCCB>" + m.desc + "</color>";
+        setText(r.head, head);
+        setText(r.sub, sub);
+        if (snap) { r.tog = m.enabled ? 1.f : 0.f; applyToggle(r); }
+    }
+    setText(pageText, std::to_string(page + 1) + " / " + std::to_string(pages));
+    setActive(pager, pages > 1);
+    setActive(emptyBox, mods.empty());
+}
+
+static void build() {
+    kGO = core("GameObject"); kTransform = core("Transform"); kRect = core("RectTransform");
+    kImage = uik("Image"); kText = uik("Text"); kGraphic = uik("Graphic");
+    kCG = klass("UnityEngine.UIModule.dll", "UnityEngine", "CanvasGroup");
+    mPos = meth(kRect, "set_anchoredPosition", 1); mSize = meth(kRect, "set_sizeDelta", 1);
+    mAnchMin = meth(kRect, "set_anchorMin", 1); mAnchMax = meth(kRect, "set_anchorMax", 1);
+    mPivot = meth(kRect, "set_pivot", 1);
+    mColor = meth(kGraphic, "set_color", 1); mActive = meth(kGO, "SetActive", 1);
+    mText = meth(kText, "set_text", 1);
+    mSprite = meth(kImage, "set_sprite", 1); mType = meth(kImage, "set_type", 1);
+    mAlpha = meth(kCG, "set_alpha", 1);
+    fAlpha = (void (*)(void*, float))resolve_icall("UnityEngine.CanvasGroup::set_alpha(System.Single)");
+    if (!kGO || !kTransform || !kRect || !kImage || !kText || !kGraphic || !mPos || !mSize || !mAnchMin ||
+        !mAnchMax || !mPivot || !mColor || !mActive || !mText) {
+        LOG("ui: missing core classes or methods");
+        failed = true;
+        return;
+    }
+    void* screen = core("Screen");
+    W = (float)value<int>(call(screen, "get_width", 0, nullptr));
+    H = (float)value<int>(call(screen, "get_height", 0, nullptr));
+    s = H / 720.f;
+    font = find_font();
+    if (!font) { LOG("ui: no font"); failed = true; return; }
+    roundOk = mSprite && mType;
+    if (roundOk) roundTex = makeTexture();
+    roundOk = roundOk && roundTex;
+
+    // кореневий Canvas
+    root.go = gameObject("GGLoaderUI");
+    void* canvas = klass("UnityEngine.UIModule.dll", "UnityEngine", "Canvas");
+    void* c = addTo(root.go, canvas);
+    // Canvas.set_renderMode вирізаний з C#-коду гри, тому кличемо функцію рушія напряму
+    auto setRenderMode = (void (*)(void*, int))resolve_icall("UnityEngine.Canvas::set_renderMode(UnityEngine.RenderMode)");
+    if (setRenderMode) setRenderMode(c, 0);  // ScreenSpaceOverlay
+    root.rt = call(kGO, "get_transform", 0, root.go);
+    setInt(canvas, "set_sortingOrder", c, 30000);
+    addTo(root.go, uik("GraphicRaycaster"), false);   // дотики по меню не проходять у гру
+    set(core("Object"), "DontDestroyOnLoad", nullptr, root.go);
+
+    const float R = 22 * s;
+    // затемнення за панеллю
+    dim = box(root, { 0, 0, W, H }, 0x00000000);
+
+    // ---- кнопка Mods ----
+    float bw = 150 * s, bh = 46 * s;
+    btnX = W - 28 * s - bw; btnY = H - 28 * s - bh;
+    btn = box(root, { btnX, btnY, bw, bh }, 0x00000000);
+    btn.cg = addTo(btn.go, kCG, false);
+    box(btn, { 0, 0, bw, bh }, C_ACCENT, bh / 2);
+    box(btn, { 2.5f * s, 2.5f * s, bw - 5 * s, bh - 5 * s }, 0x10131AF6, (bh - 5 * s) / 2);
+    for (int i = 0; i < 4; i++) {   // іконка 2x2
+        float gx = 20 * s + (i % 2) * 10 * s, gy = (bh - 17 * s) / 2 + (i / 2) * 10 * s;
+        box(btn, { gx, gy, 7 * s, 7 * s }, i == 3 ? 0x2DD4BF88 : C_ACCENT, 2 * s);
+    }
+    label(btn, { 46 * s, 0, 64 * s, bh }, "<b>Mods</b>", 19, 3);
+    float bd = 24 * s;
+    box(btn, { bw - 14 * s - bd, (bh - bd) / 2, bd, bd }, C_ACCENT, bd / 2);
+    label(btn, { bw - 14 * s - bd, (bh - bd) / 2, bd, bd }, "<b>" + std::to_string(mods.size()) + "</b>", 14, 4, C_INK);
+    btnHit = { btnX - 8 * s, btnY - 8 * s, bw + 16 * s, bh + 16 * s };
+
+    // ---- панель ----
+    float pw = 560 * s, ph = 590 * s;
+    panX = W - 28 * s - pw; panY = btnY - 12 * s - ph;
+    panelHit = { panX, panY, pw, ph };
+    panelRoot = box(root, { panX, panY, pw, ph }, 0x00000000);
+    panelRoot.cg = addTo(panelRoot.go, kCG, false);
+    const float sp[3] = { 4, 10, 18 };
+    const unsigned shadowC[3] = { 0x00000028, 0x0000001A, 0x00000010 };
+    for (int i = 0; i < 3; i++)   // м'яка тінь з трьох шарів
+        box(panelRoot, { -sp[i] * s, (-sp[i] - 8) * s, pw + 2 * sp[i] * s, ph + 2 * sp[i] * s }, shadowC[i], R + sp[i] * s);
+    box(panelRoot, { -1.5f * s, -1.5f * s, pw + 3 * s, ph + 3 * s }, 0xFFFFFF1E, R + 1.5f * s);
+    box(panelRoot, { 0, 0, pw, ph }, C_PANEL, R);
+
+    // шапка
+    for (int i = 0; i < 4; i++)
+        box(panelRoot, { (22 + (i % 2) * 15) * s, ph - (55 - (i / 2) * 15) * s, 11 * s, 11 * s }, i == 3 ? 0x2DD4BF88 : C_ACCENT, 3 * s);
+    label(panelRoot, { 64 * s, ph - 52 * s, 300 * s, 36 * s }, "<b>Mods</b>", 24, 3);
+    subTitle = label(panelRoot, { 64 * s, ph - 76 * s, 300 * s, 22 * s }, "", 14, 3, C_DIM);
+    float cb = 40 * s;
+    Rect cr = { pw - 24 * s - cb, ph - 42 * s - cb / 2, cb, cb };
+    Node closeBtn = box(panelRoot, cr, C_BTN, cb / 2);
+    label(closeBtn, { 0, 0, cb, cb * 1.05f }, "\xC3\x97", 28, 4);
+    closeHit = { panX + cr.x - 10 * s, panY + cr.y - 10 * s, cb + 20 * s, cb + 20 * s };
+    box(panelRoot, { 20 * s, ph - 84 * s, pw - 40 * s, 1.5f * s }, 0xFFFFFF14);
+
+    // рядки модів
+    for (int i = 0; i < PER_PAGE; i++) {
+        Row& r = rows[i];
+        float rw = pw - 32 * s, rh = 96 * s;
+        Rect rr = { 16 * s, ph - 192 * s - i * 106 * s, rw, rh };
+        r.y = rr.y;
+        r.card = box(panelRoot, rr, C_CARD, 14 * s);
+        r.card.cg = addTo(r.card.go, kCG, false);
+        r.stripe = box(r.card, { 10 * s, 24 * s, 4 * s, 48 * s }, C_STRIPE_OFF, 2 * s).img;
+        r.head = label(r.card, { 26 * s, 52 * s, rw - 26 * s - 96 * s, 34 * s }, "", 20, 3);
+        r.sub = label(r.card, { 26 * s, 8 * s, rw - 26 * s - 96 * s, 46 * s }, "", 15, 0);
+        float tw = 62 * s, th = 34 * s;
+        r.track = box(r.card, { rw - 16 * s - tw, (rh - th) / 2, tw, th }, C_TRACK_OFF, th / 2);
+        r.knob = box(r.track, { 4 * s, 4 * s, 26 * s, 26 * s }, C_KNOB_OFF, 13 * s);
+        r.hit = { panX + rr.x, panY + rr.y, rr.w, rr.h };
+    }
+
+    // перемикач сторінок
+    pager = box(panelRoot, { 0, 0, pw, 80 * s }, 0x00000000);
+    Rect pr = { pw / 2 - 132 * s, 16 * s, 64 * s, 46 * s }, nr = { pw / 2 + 68 * s, 16 * s, 64 * s, 46 * s };
+    Node pb = box(pager, pr, C_CARD, 14 * s), nb = box(pager, nr, C_CARD, 14 * s);
+    label(pb, { 0, 0, pr.w, pr.h * 1.05f }, "\xE2\x80\xB9", 30, 4);
+    label(nb, { 0, 0, nr.w, nr.h * 1.05f }, "\xE2\x80\xBA", 30, 4);
+    pageText = label(pager, { pw / 2 - 60 * s, 16 * s, 120 * s, 46 * s }, "", 18, 4, C_DIM);
+    prevHit = { panX + pr.x, panY + pr.y - 6 * s, pr.w, pr.h + 12 * s };
+    nextHit = { panX + nr.x, panY + nr.y - 6 * s, nr.w, nr.h + 12 * s };
+
+    // порожній список
+    emptyBox = box(panelRoot, { 0, 0, pw, ph - 84 * s }, 0x00000000);
+    label(emptyBox, { 0, 0, pw, ph - 84 * s }, "<b>No mods installed</b>\n<color=#8E97AA><size=" + std::to_string((int)(15 * s)) +
+          ">Drop .so mods into the mods folder</size></color>", 20, 4);
+
+    refresh(true);
+
+    // початковий стан: усе сховано, кнопка чекає на анімацію появи
+    setActive(dim, false);
+    setActive(panelRoot, false);
+    btnT = panT = 0;
+    setAlpha(btn, 0);
+    setPos(btn, btnX + 70 * s, btnY);
+    LOG("ui: built %dx%d, rounded corners %s", (int)W, (int)H, spriteOk ? "on" : "off (flat)");
+}
+
+// ---------- введення ----------
+static bool inside(const Rect& r, float x, float y) { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+
+static void initHooks() {
+    fTimeScale = (float (*)())resolve_icall("UnityEngine.Time::get_timeScale()");
+    if (!fTimeScale) mTimeScale = meth(core("Time"), "get_timeScale", 0);
+    fMouseDown = (bool (*)(int))resolve_icall("UnityEngine.Input::GetMouseButtonDown(System.Int32)");
+    void* in = klass("UnityEngine.InputLegacyModule.dll", "UnityEngine", "Input");
+    if (!fMouseDown) mMouseDown = meth(in, "GetMouseButtonDown", 1);
+    mMousePos = meth(in, "get_mousePosition", 0);
+    noPauseInfo = !fTimeScale && !mTimeScale;
+    LOG("ui: pause detect %s, input %s", noPauseInfo ? "UNAVAILABLE (menu always visible)" : (fTimeScale ? "icall" : "managed"),
+        fMouseDown ? "icall" : (mMouseDown ? "managed" : "NONE"));
+}
+static bool isPaused() {
+    if (noPauseInfo) return true;
+    float ts = fTimeScale ? fTimeScale() : value<float>(invoke(mTimeScale, nullptr, nullptr));
+    return ts < 0.001f;
+}
+static bool mouseDown() {
+    if (fMouseDown) return fMouseDown(0);
+    if (!mMouseDown) return false;
+    int b = 0;
+    void* a[] = { &b };
+    return value<bool>(invoke(mMouseDown, nullptr, a));
+}
+
+static void openPanel(bool v) {
+    isOpen = v;
+    if (v) rowsT = 0;
+}
+
+static void handleTap() {
+    struct V3 { float x, y, z; };
+    V3 p = value<V3>(invoke(mMousePos, nullptr, nullptr));
+    if (btnT > 0.5f && inside(btnHit, p.x, p.y)) { openPanel(!isOpen); return; }
+    if (!isOpen) return;
+    if (!inside(panelHit, p.x, p.y) || inside(closeHit, p.x, p.y)) { openPanel(false); return; }
+    if (pageCount() > 1) {
+        if (inside(prevHit, p.x, p.y)) { page--; refresh(true); rowsT = 0; return; }
+        if (inside(nextHit, p.x, p.y)) { page++; refresh(true); rowsT = 0; return; }
+    }
+    for (int i = 0; i < PER_PAGE; i++) {
+        size_t n = (size_t)page * PER_PAGE + i;
+        if (n < mods.size() && inside(rows[i].hit, p.x, p.y)) {
+            if (mods[n].locked) return;
+            mods[n].enabled = !mods[n].enabled;
+            refresh(false);   // перемикач плавно доїде сам
+            save_state();
+            return;
+        }
+    }
+}
+
+// ---------- головний цикл (щокадру) ----------
+static void tick() {
+    static bool inited;
+    if (!inited) { inited = true; initHooks(); }
+    if (failed) return;
+
+    // пауза з гістерезисом у 3 кадри, щоб не мигало на переходах
+    static int streak;
+    bool now = isPaused();
+    if (now != paused) {
+        if (++streak >= 3) {
+            paused = now;
+            streak = 0;
+            static int logs;
+            if (logs++ < 40) LOG("ui: game %s", paused ? "paused" : "resumed");
+            if (paused && ready) { setActive(root, true); shown = true; }
+            if (!paused) isOpen = false;
+        }
+    } else streak = 0;
+
+    if (!ready) {
+        if (!paused) return;   // інтерфейс будується при першій паузі, а не під час гри
+        build();
+        if (failed) { LOG("ui: failed"); return; }
+        ready = shown = true;
+        LOG("ui: ready");
+    }
+    if (!shown) return;
+
+    using clk = std::chrono::steady_clock;
+    static clk::time_point last = clk::now();
+    clk::time_point t = clk::now();
+    float dt = std::chrono::duration<float>(t - last).count();
+    last = t;
+    if (dt > 0.05f) dt = 0.05f;
+
+    if (paused && mouseDown()) handleTap();
+
+    float btnGoal = paused ? 1.f : 0.f, panGoal = (paused && isOpen) ? 1.f : 0.f;
+    bool moving = false;
+    if (btnT != btnGoal) {
+        btnT = approach(btnT, btnGoal, dt / (btnGoal > btnT ? 0.38f : 0.2f));
+        setPos(btn, btnX + (1 - easeBack(btnT)) * 70 * s, btnY);
+        setAlpha(btn, easeOut(btnT));
+        moving = true;
+    }
+    if (panT != panGoal) {
+        bool opening = panT == 0;
+        panT = approach(panT, panGoal, dt / (panGoal > panT ? 0.34f : 0.18f));
+        if (opening) { setActive(dim, true); setActive(panelRoot, true); rowsT = 0; }
+        float e = easeOut(panT);
+        setPos(panelRoot, panX, panY + (1 - e) * 26 * s);
+        setAlpha(panelRoot, e);
+        static unsigned lastDim = 0xFFFF;
+        unsigned d = (unsigned)(e * 125.f);
+        if (d != lastDim) { lastDim = d; paint(dim.img, d); }
+        if (panT == 0) { setActive(dim, false); setActive(panelRoot, false); }
+        moving = true;
+    }
+    if (panT > 0) {
+        if (rowsT < 1.3f) {   // поява рядків по черзі
+            rowsT += dt;
+            for (int i = 0; i < PER_PAGE; i++) {
+                float a = easeOut((rowsT - 0.10f - i * 0.055f) / 0.30f);
+                setPos(rows[i].card, 16 * s + (1 - a) * 34 * s, rows[i].y);
+                setAlpha(rows[i].card, a);
+            }
+            moving = true;
+        }
+        for (int i = 0; i < PER_PAGE; i++) {   // плавні перемикачі
+            size_t n = (size_t)page * PER_PAGE + i;
+            if (n >= mods.size()) continue;
+            float goal = mods[n].enabled ? 1.f : 0.f;
+            if (rows[i].tog != goal) {
+                rows[i].tog = approach(rows[i].tog, goal, dt * 7.f);
+                applyToggle(rows[i]);
+                moving = true;
+            }
+        }
+    }
+    // після зникнення кнопки та панелі повністю вимикаємо весь Canvas
+    if (!paused && !moving && btnT == 0 && panT == 0) { setActive(root, false); shown = false; }
+}
+
+}  // namespace ui
