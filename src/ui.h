@@ -474,33 +474,48 @@ static void initHooks() {
     LOG("ui: pause detect %s, input %s", noPauseInfo ? "UNAVAILABLE (menu always visible)" : (fTimeScale ? "icall" : "managed"),
         fMouseDown ? "icall" : (mMouseDown ? "managed" : "NONE"));
 }
-// Головне меню: активна сцена називається "MainMenu" (перевіряємо раз на 10 кадрів)
+// Головне меню = гравця (об'єкта PLAYER) ще немає в сцені або сцена називається "MainMenu".
+// Перевіряємо раз на 15 кадрів; зміни пишемо в лог, щоб було видно назву сцени.
 static bool inMainMenu() {
     static bool init, cached;
     static int frame;
-    static const void *mActive, *mName;
+    static const void *mActive, *mName, *mFind;
+    static std::string lastScene = "?";
+    static int lastPlayer = -1;
     if (!init) {
         init = true;
         void* mgr = klass("UnityEngine.CoreModule.dll", "UnityEngine.SceneManagement", "SceneManager");
         void* scene = klass("UnityEngine.CoreModule.dll", "UnityEngine.SceneManagement", "Scene");
         mActive = meth(mgr, "GetActiveScene", 0);
         mName = meth(scene, "get_name", 0);
-        LOG("ui: main menu detect %s", mActive && mName ? "on" : "UNAVAILABLE");
+        mFind = meth(core("GameObject"), "Find", 1);
+        LOG("ui: main menu detect scene=%s find=%s", mActive && mName ? "on" : "off", mFind ? "on" : "off");
     }
-    if (!mActive || !mName) return false;
-    if (frame++ % 10) return cached;
-    void* sc = invoke(mActive, nullptr, nullptr);
-    void* nm = sc ? invoke(mName, sc, nullptr) : nullptr;
-    static const char* want = "MainMenu";
-    bool eq = false;
-    if (nm) {
-        const uint16_t* c = string_chars(nm);
-        int n = string_length(nm);
-        eq = n == (int)strlen(want);
-        for (int i = 0; eq && i < n; i++) eq = c[i] == (uint16_t)want[i];
+    if (frame++ % 15) return cached;
+
+    std::string name = "?";
+    if (mActive && mName) {
+        void* sc = invoke(mActive, nullptr, nullptr);
+        void* nm = sc ? invoke(mName, sc, nullptr) : nullptr;
+        if (nm) {
+            const uint16_t* c = string_chars(nm);
+            int n = string_length(nm);
+            name.clear();
+            for (int i = 0; i < n && i < 40; i++) name += c[i] < 128 ? (char)c[i] : '?';
+        }
     }
-    if (eq != cached) LOG("ui: main menu %s", eq ? "entered" : "left");
-    return cached = eq;
+    int player = -1;
+    if (mFind) {
+        void* arg[] = { string_new("PLAYER") };
+        player = invoke(mFind, nullptr, arg) ? 1 : 0;
+    }
+    bool menu = name == "MainMenu" || player == 0;
+    if (name != lastScene || player != lastPlayer) {
+        lastScene = name;
+        lastPlayer = player;
+        LOG("ui: scene '%s', player %d, menu %d", name.c_str(), player, (int)menu);
+    }
+    return cached = menu;
 }
 static bool isPaused() {
     if (noPauseInfo) return true;
