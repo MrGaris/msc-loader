@@ -474,8 +474,37 @@ static void initHooks() {
     LOG("ui: pause detect %s, input %s", noPauseInfo ? "UNAVAILABLE (menu always visible)" : (fTimeScale ? "icall" : "managed"),
         fMouseDown ? "icall" : (mMouseDown ? "managed" : "NONE"));
 }
+// Головне меню: активна сцена називається "MainMenu" (перевіряємо раз на 10 кадрів)
+static bool inMainMenu() {
+    static bool init, cached;
+    static int frame;
+    static const void *mActive, *mName;
+    if (!init) {
+        init = true;
+        void* mgr = klass("UnityEngine.CoreModule.dll", "UnityEngine.SceneManagement", "SceneManager");
+        void* scene = klass("UnityEngine.CoreModule.dll", "UnityEngine.SceneManagement", "Scene");
+        mActive = meth(mgr, "GetActiveScene", 0);
+        mName = meth(scene, "get_name", 0);
+        LOG("ui: main menu detect %s", mActive && mName ? "on" : "UNAVAILABLE");
+    }
+    if (!mActive || !mName) return false;
+    if (frame++ % 10) return cached;
+    void* sc = invoke(mActive, nullptr, nullptr);
+    void* nm = sc ? invoke(mName, sc, nullptr) : nullptr;
+    static const char* want = "MainMenu";
+    bool eq = false;
+    if (nm) {
+        const uint16_t* c = string_chars(nm);
+        int n = string_length(nm);
+        eq = n == (int)strlen(want);
+        for (int i = 0; eq && i < n; i++) eq = c[i] == (uint16_t)want[i];
+    }
+    if (eq != cached) LOG("ui: main menu %s", eq ? "entered" : "left");
+    return cached = eq;
+}
 static bool isPaused() {
     if (noPauseInfo) return true;
+    if (inMainMenu()) return true;   // у головному меню кнопка теж видима
     float ts = fTimeScale ? fTimeScale() : value<float>(invoke(mTimeScale, nullptr, nullptr));
     return ts < 0.001f;
 }

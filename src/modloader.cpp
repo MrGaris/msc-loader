@@ -68,14 +68,14 @@ static void* invoke(const void* m, void* obj, void** args) {
 
 static void* new_string(const char* s) { return string_new(s); }
 
+static const uint16_t* (*string_chars)(void*);
+static int (*string_length)(void*);
 #include "ui.h"
 
 static void* (*class_get_methods)(void*, void**);
 static unsigned (*method_get_param_count)(const void*);
 static const void* (*method_get_param)(const void*, unsigned);
 static char* (*type_get_name)(const void*);
-static const uint16_t* (*string_chars)(void*);
-static int (*string_length)(void*);
 
 static void* find_class(const char* dll, const char* ns, const char* cls) {
     size_t n = 0;
