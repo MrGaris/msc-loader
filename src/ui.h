@@ -34,16 +34,32 @@ struct Node {
 };
 struct Row {
     Node card, track, knob;
-    void *stripe = nullptr, *head = nullptr, *sub = nullptr;
+    void *stripe = nullptr, *head = nullptr, *sub = nullptr, *avImg = nullptr, *avLbl = nullptr;
+    unsigned avCol = 0;
     float tog = 0, y = 0;
     Rect hit{};
 };
 
 // ---------- палітра ----------
-static const unsigned C_PANEL = 0x12151CF8, C_CARD = 0x1B202BFF, C_ACCENT = 0x2DD4BFFF,
-    C_TEXT = 0xF1F4F9FF, C_DIM = 0x8E97AAFF, C_BTN = 0x262B38FF, C_INK = 0x0B1014FF,
-    C_TRACK_OFF = 0x373E4DFF, C_TRACK_ON = 0x14B8A6FF, C_KNOB_OFF = 0x9AA3B5FF, C_KNOB_ON = 0xFFFFFFFF,
-    C_STRIPE_OFF = 0x373E4DFF, C_STRIPE_ON = 0x2DD4BFFF;
+static const unsigned C_PANEL = 0x12151CF8, C_CARD = 0x1B202BFF, C_TEXT = 0xF1F4F9FF, C_DIM = 0x8E97AAFF,
+    C_BTN = 0x262B38FF, C_INK = 0x0B1014FF, C_TRACK_OFF = 0x373E4DFF, C_KNOB_OFF = 0x9AA3B5FF,
+    C_KNOB_ON = 0xFFFFFFFF, C_STRIPE_OFF = 0x373E4DFF;
+// акцентний колір залежить від теми (вкладка Settings)
+static const unsigned THEMES[5] = { 0x2DD4BFFF, 0x60A5FAFF, 0xA78BFAFF, 0xF472B6FF, 0xFBBF24FF };
+static const float SIZE_MUL[3] = { 1.0f, 0.85f, 0.7f };
+static const unsigned AVATARS[6] = { 0x2DD4BFFF, 0x60A5FAFF, 0xA78BFAFF, 0xF472B6FF, 0xFBBF24FF, 0x4ADE80FF };
+static int themeIdx, sizeIdx;
+static unsigned C_ACCENT = 0x2DD4BFFF, C_TRACK_ON = 0x14B8A6FF, C_STRIPE_ON = 0x2DD4BFFF;
+static unsigned darken(unsigned c, float f) {
+    unsigned r = (unsigned)(((c >> 24) & 255) * f), g = (unsigned)(((c >> 16) & 255) * f), b = (unsigned)(((c >> 8) & 255) * f);
+    return (r << 24) | (g << 16) | (b << 8) | 0xFF;
+}
+static void applyTheme() {
+    C_ACCENT = C_STRIPE_ON = THEMES[themeIdx];
+    C_TRACK_ON = darken(C_ACCENT, 0.82f);
+}
+static unsigned ACC_SOFT() { return (C_ACCENT & 0xFFFFFF00u) | 0x88u; }
+static std::string hexColor(unsigned c) { char b[16]; snprintf(b, sizeof(b), "#%06X", c >> 8); return b; }
 
 // ---------- стан ----------
 static bool failed, ready, paused, isOpen, shown, noPauseInfo, roundOk, spriteOk;
@@ -65,6 +81,23 @@ static Row rows[PER_PAGE];
 static void *subTitle, *pageText;
 static Rect btnHit, panelHit, closeHit, prevHit, nextHit;
 static float btnX, btnY, panX, panY;
+
+// нове: вкладки, налаштування, лічильник FPS, графік, привітання
+static int tab;   // 0 Mods, 1 Info, 2 Settings
+static Node tabNode[3], infoRoot, setRoot, fpsHolder, toast, themeRing;
+static Node sizeChip[3], themeDot[5];
+static void *tabLbl[3], *sizeLbl[3];
+static Rect tabHit[3], sizeHit[3], themeHit[5];
+static void *infoText, *perfText, *fpsLabel;
+static Row fpsRow, toastRow;
+static const int HIST = 40;
+static Node bars[HIST];
+static float hist[HIST], barH[HIST], graphH, graphBW, curFps;
+static unsigned barC[HIST];
+static int histN;
+static bool fpsOn, toastOn = true, cfgLoaded, toastDone, pendingRebuild;
+static float toastT = -1, toastX, toastY;
+static unsigned epoch, builtEpoch;
 
 // ---------- il2cpp: класи й методи (все кешується) ----------
 static void* image(const char* dll) {
@@ -174,7 +207,7 @@ static void attach(Node& n, Node& parent, Rect r) {
 }
 
 // ---------- заокруглені кути: одна текстура 9-slice, різні радіуси через pixelsPerUnit ----------
-static const int TR = 24;   // радіус кута в текстурі
+static const int TR = 64;   // радіус кута в текстурі (великий, щоб краї були гладкими)
 static std::unordered_map<int, void*> sprites;
 
 static void* makeTexture() {
@@ -222,9 +255,11 @@ static void* makeTexture() {
         void* a[] = { &t, &f };
         soft(kT, "Apply", 2, tex, a);
     }
-    int clampMode = 1;
+    int clampMode = 1, bilinear = 1;
     void* wa[] = { &clampMode };
     soft(core("Texture"), "set_wrapMode", 1, tex, wa);
+    void* fa[] = { &bilinear };
+    soft(core("Texture"), "set_filterMode", 1, tex, fa);   // згладжене масштабування
     return tex;
 }
 
@@ -300,7 +335,9 @@ static void applyToggle(Row& r) {
     float e = easeInOut(r.tog);
     paint(r.track.img, mix(C_TRACK_OFF, C_TRACK_ON, e));
     paint(r.knob.img, mix(C_KNOB_OFF, C_KNOB_ON, e));
-    paint(r.stripe, mix(C_STRIPE_OFF, C_STRIPE_ON, e));
+    if (r.stripe) paint(r.stripe, mix(C_STRIPE_OFF, C_STRIPE_ON, e));
+    if (r.avImg) paint(r.avImg, mix(C_STRIPE_OFF, r.avCol, e));
+    if (r.avLbl) paint(r.avLbl, mix(C_DIM, C_INK, e));
     setPos(r.knob, (4 + 30 * e) * s, 4 * s);
 }
 
@@ -313,22 +350,113 @@ static void refresh(bool snap) {
     for (int i = 0; i < PER_PAGE; i++) {
         size_t n = (size_t)page * PER_PAGE + i;
         Row& r = rows[i];
-        setActive(r.card, n < mods.size());
+        setActive(r.card, n < mods.size() && tab == 0);
         if (n >= mods.size()) continue;
         Mod& m = mods[n];
         std::string head = "<b>" + m.name + "</b>";
         if (m.locked) head += "  <color=#F59E0B>PC</color>";
-        else if (!m.version.empty()) head += "  <color=#5EEAD4>" + std::string(isdigit((unsigned char)m.version[0]) ? "v" : "") + m.version + "</color>";
+        else if (!m.version.empty()) head += "  <color=" + hexColor(C_ACCENT) + ">" + std::string(isdigit((unsigned char)m.version[0]) ? "v" : "") + m.version + "</color>";
         std::string sub;
         if (!m.author.empty()) sub += "<color=#8E97AA>by " + m.author + "</color>\n";
         sub += "<color=#B4BCCB>" + m.desc + "</color>";
         setText(r.head, head);
         setText(r.sub, sub);
-        if (snap) { r.tog = m.enabled ? 1.f : 0.f; applyToggle(r); }
+        unsigned h = 0;
+        for (char ch : m.name) h = h * 31 + (unsigned char)ch;
+        r.avCol = AVATARS[h % 6];
+        char first = m.name.empty() ? '?' : m.name[0];
+        setText(r.avLbl, std::string(1, (unsigned char)first < 128 ? (char)toupper((unsigned char)first) : '?'));
+        if (snap) r.tog = m.enabled ? 1.f : 0.f;
+        applyToggle(r);
     }
     setText(pageText, std::to_string(page + 1) + " / " + std::to_string(pages));
-    setActive(pager, pages > 1);
-    setActive(emptyBox, mods.empty());
+    setActive(pager, pages > 1 && tab == 0);
+    setActive(emptyBox, mods.empty() && tab == 0);
+}
+
+static bool alive(void* o) {
+    static const void* m = meth(core("Object"), "op_Implicit", 1);
+    if (!o) return false;
+    if (!m) return true;
+    void* a[] = { o };
+    void* r = invoke(m, nullptr, a);
+    return r && *(bool*)((char*)r + 16);
+}
+
+static std::string cfgPath() { return "/sdcard/" + modsPath + "/ggloader.cfg"; }
+static void loadCfg() {
+    if (cfgLoaded) return;
+    cfgLoaded = true;
+    if (FILE* f = fopen(cfgPath().c_str(), "r")) {
+        char line[64];
+        while (fgets(line, sizeof(line), f)) {
+            int v;
+            if (sscanf(line, "fps=%d", &v) == 1) fpsOn = v != 0;
+            else if (sscanf(line, "toast=%d", &v) == 1) toastOn = v != 0;
+            else if (sscanf(line, "theme=%d", &v) == 1) themeIdx = v < 0 || v > 4 ? 0 : v;
+            else if (sscanf(line, "size=%d", &v) == 1) sizeIdx = v < 0 || v > 2 ? 0 : v;
+        }
+        fclose(f);
+    }
+}
+static void saveCfg() {
+    if (FILE* f = fopen(cfgPath().c_str(), "w")) {
+        fprintf(f, "fps=%d\ntoast=%d\ntheme=%d\nsize=%d\n", fpsOn ? 1 : 0, toastOn ? 1 : 0, themeIdx, sizeIdx);
+        fclose(f);
+    }
+}
+
+static std::string ascii(void* str) {
+    std::string out;
+    if (!str) return "?";
+    const uint16_t* c = string_chars(str);
+    int n = string_length(str);
+    for (int i = 0; i < n && i < 80; i++) out += c[i] < 128 ? (char)c[i] : '?';
+    return out;
+}
+static std::string sysStr(const char* cls, const char* getter) {
+    return ascii(soft(core(cls), getter, 0, nullptr));
+}
+static std::string systemInfo() {
+    int mem = value<int>(soft(core("SystemInfo"), "get_systemMemorySize", 0, nullptr));
+    int act = 0;
+    for (auto& m : mods) if (m.enabled) act++;
+    auto row = [](const char* k, const std::string& v) { return "<color=#8E97AA>" + std::string(k) + "</color>   " + v + "\n"; };
+    return "<b>GGLoader</b>  <color=" + hexColor(C_ACCENT) + ">v2.1</color>\n\n" +
+           row("Game      ", sysStr("Application", "get_version") + "  (Unity " + sysStr("Application", "get_unityVersion") + ")") +
+           row("Device    ", sysStr("SystemInfo", "get_deviceModel")) +
+           row("GPU        ", sysStr("SystemInfo", "get_graphicsDeviceName")) +
+           row("Memory   ", std::to_string(mem) + " MB") +
+           row("Screen    ", std::to_string((int)W) + " x " + std::to_string((int)H)) +
+           row("Mods       ", std::to_string(mods.size()) + " loaded, " + std::to_string(act) + " active");
+}
+
+static void updatePerf() {
+    float sum = 0, low = 1e9f;
+    for (int i = HIST - histN; i < HIST; i++) { sum += hist[i]; low = fminf(low, hist[i]); }
+    float avg = histN ? sum / histN : 0;
+    if (!histN) low = 0;
+    setText(perfText, "<b>Performance</b>   <color=#8E97AA>now " + std::to_string((int)lrintf(curFps)) + "  \xC2\xB7  avg " +
+            std::to_string((int)lrintf(avg)) + "  \xC2\xB7  low " + std::to_string((int)lrintf(low)) + " FPS</color>");
+    for (int i = 0; i < HIST; i++) {
+        float v = i >= HIST - histN ? hist[i] : 0;
+        float hgt = fmaxf(3 * s, graphH * fminf(v, 90.f) / 90.f);
+        unsigned c = v <= 0 ? C_TRACK_OFF : v >= 50 ? 0x4ADE80FF : v >= 30 ? 0xFACC15FF : 0xF87171FF;
+        if (fabsf(hgt - barH[i]) > 0.5f) { barH[i] = hgt; vec2(mSize, bars[i].rt, graphBW * 0.72f, hgt); }
+        if (c != barC[i]) { barC[i] = c; paint(bars[i].img, c); }
+    }
+}
+
+static void destroyUI() {
+    if (root.go) { void* a[] = { root.go }; soft(core("Object"), "Destroy", 1, nullptr, a); }
+    root = dim = btn = panelRoot = pager = emptyBox = infoRoot = setRoot = fpsHolder = toast = themeRing = Node();
+    for (auto& n : tabNode) n = Node();
+    for (auto& n : sizeChip) n = Node();
+    for (auto& n : themeDot) n = Node();
+    for (auto& n : bars) n = Node();
+    for (auto& r : rows) r = Row();
+    fpsRow = toastRow = Row();
+    toastT = -1;
 }
 
 static void build() {
@@ -352,12 +480,24 @@ static void build() {
     void* screen = core("Screen");
     W = (float)value<int>(call(screen, "get_width", 0, nullptr));
     H = (float)value<int>(call(screen, "get_height", 0, nullptr));
-    s = H / 720.f;
+    loadCfg();
+    applyTheme();
+    s = H / 720.f * SIZE_MUL[sizeIdx];
+    float insL = 0, insR = 0, insT = 0;   // вирізи екрана (safe area)
+    if (void* sa = soft(core("Screen"), "get_safeArea", 0, nullptr)) {
+        float* r = (float*)((char*)sa + 16);
+        insL = fminf(fmaxf(r[0], 0.f), 200 * s);
+        insR = fminf(fmaxf(W - (r[0] + r[2]), 0.f), 200 * s);
+        insT = fminf(fmaxf(H - (r[1] + r[3]), 0.f), 200 * s);
+    }
+    const float mR = 28 * s + insR, mT = 28 * s + insT, mL = 18 * s + insL;
     font = find_font();
     if (!font) { LOG("ui: no font"); failed = true; return; }
     roundOk = mSprite && mType;
-    if (roundOk) roundTex = makeTexture();
+    if (roundOk && (!roundTex || !alive(roundTex))) { roundTex = makeTexture(); sprites.clear(); }
     roundOk = roundOk && roundTex;
+    tab = 0;
+    loadCfg();
 
     // кореневий Canvas
     root.go = gameObject("GGLoaderUI");
@@ -377,14 +517,14 @@ static void build() {
 
     // ---- кнопка Mods ----
     float bw = 150 * s, bh = 46 * s;
-    btnX = W - 28 * s - bw; btnY = H - 28 * s - bh;
+    btnX = W - mR - bw; btnY = H - mT - bh;
     btn = box(root, { btnX, btnY, bw, bh }, 0x00000000);
     btn.cg = addTo(btn.go, kCG, false);
     box(btn, { 0, 0, bw, bh }, C_ACCENT, bh / 2);
     box(btn, { 2.5f * s, 2.5f * s, bw - 5 * s, bh - 5 * s }, 0x10131AF6, (bh - 5 * s) / 2);
     for (int i = 0; i < 4; i++) {   // іконка 2x2
         float gx = 20 * s + (i % 2) * 10 * s, gy = (bh - 17 * s) / 2 + (i / 2) * 10 * s;
-        box(btn, { gx, gy, 7 * s, 7 * s }, i == 3 ? 0x2DD4BF88 : C_ACCENT, 2 * s);
+        box(btn, { gx, gy, 7 * s, 7 * s }, i == 3 ? ACC_SOFT() : C_ACCENT, 2 * s);
     }
     label(btn, { 46 * s, 0, 64 * s, bh }, "<b>Mods</b>", 19, 3);
     float bd = 24 * s;
@@ -394,7 +534,7 @@ static void build() {
 
     // ---- панель ----
     float pw = 560 * s, ph = 590 * s;
-    panX = W - 28 * s - pw; panY = btnY - 12 * s - ph;
+    panX = W - mR - pw; panY = btnY - 12 * s - ph;
     panelHit = { panX, panY, pw, ph };
     panelRoot = box(root, { panX, panY, pw, ph }, 0x00000000);
     panelRoot.cg = addTo(panelRoot.go, kCG, false);
@@ -407,9 +547,9 @@ static void build() {
 
     // шапка
     for (int i = 0; i < 4; i++)
-        box(panelRoot, { (22 + (i % 2) * 15) * s, ph - (55 - (i / 2) * 15) * s, 11 * s, 11 * s }, i == 3 ? 0x2DD4BF88 : C_ACCENT, 3 * s);
-    label(panelRoot, { 64 * s, ph - 52 * s, 300 * s, 36 * s }, "<b>Mods</b>", 24, 3);
-    subTitle = label(panelRoot, { 64 * s, ph - 76 * s, 300 * s, 22 * s }, "", 14, 3, C_DIM);
+        box(panelRoot, { (22 + (i % 2) * 15) * s, ph - (55 - (i / 2) * 15) * s, 11 * s, 11 * s }, i == 3 ? ACC_SOFT() : C_ACCENT, 3 * s);
+    label(panelRoot, { 64 * s, ph - 52 * s, 250 * s, 36 * s }, "<b>Mods</b>", 24, 3);
+    subTitle = label(panelRoot, { 64 * s, ph - 76 * s, 250 * s, 22 * s }, "", 14, 3, C_DIM);
     float cb = 40 * s;
     Rect cr = { pw - 24 * s - cb, ph - 42 * s - cb / 2, cb, cb };
     Node closeBtn = box(panelRoot, cr, C_BTN, cb / 2);
@@ -425,9 +565,11 @@ static void build() {
         r.y = rr.y;
         r.card = box(panelRoot, rr, C_CARD, 14 * s);
         r.card.cg = addTo(r.card.go, kCG, false);
-        r.stripe = box(r.card, { 10 * s, 24 * s, 4 * s, 48 * s }, C_STRIPE_OFF, 2 * s).img;
-        r.head = label(r.card, { 26 * s, 52 * s, rw - 26 * s - 96 * s, 34 * s }, "", 20, 3);
-        r.sub = label(r.card, { 26 * s, 8 * s, rw - 26 * s - 96 * s, 46 * s }, "", 15, 0);
+        Node av = box(r.card, { 14 * s, (rh - 48 * s) / 2, 48 * s, 48 * s }, C_STRIPE_OFF, 24 * s);
+        r.avImg = av.img;
+        r.avLbl = label(av, { 0, 0, 48 * s, 48 * s * 1.05f }, "", 22, 4, C_INK);
+        r.head = label(r.card, { 74 * s, 52 * s, rw - 74 * s - 96 * s, 34 * s }, "", 20, 3);
+        r.sub = label(r.card, { 74 * s, 8 * s, rw - 74 * s - 96 * s, 46 * s }, "", 15, 0);
         float tw = 62 * s, th = 34 * s;
         r.track = box(r.card, { rw - 16 * s - tw, (rh - th) / 2, tw, th }, C_TRACK_OFF, th / 2);
         r.knob = box(r.track, { 4 * s, 4 * s, 26 * s, 26 * s }, C_KNOB_OFF, 13 * s);
@@ -448,6 +590,112 @@ static void build() {
     emptyBox = box(panelRoot, { 0, 0, pw, ph - 84 * s }, 0x00000000);
     label(emptyBox, { 0, 0, pw, ph - 84 * s }, "<b>No mods installed</b>\n<color=#8E97AA><size=" + std::to_string((int)(15 * s)) +
           ">Drop .so mods into the mods folder</size></color>", 20, 4);
+
+    // ---- вкладки ----
+    {
+        static const char* names[3] = { "Mods", "Info", "Settings" };
+        static const float wd[3] = { 62, 56, 82 };
+        float tph = 34 * s, ty = ph - 42 * s - tph / 2;
+        float x = pw - 24 * s - cb - 14 * s - (wd[0] + wd[1] + wd[2] + 12) * s;
+        for (int i = 0; i < 3; i++) {
+            float w = wd[i] * s;
+            tabNode[i] = box(panelRoot, { x, ty, w, tph }, i == 0 ? C_ACCENT : C_BTN, tph / 2);
+            tabLbl[i] = label(tabNode[i], { 0, 0, w, tph * 1.05f }, std::string("<b>") + names[i] + "</b>", 14, 4,
+                              i == 0 ? C_INK : C_DIM);
+            tabHit[i] = { panX + x - 3 * s, panY + ty - 6 * s, w + 6 * s, tph + 12 * s };
+            x += w + 6 * s;
+        }
+    }
+    const float rw = pw - 32 * s, rh = 96 * s;
+
+    // ---- вкладка Info: система + графік продуктивності ----
+    infoRoot = box(panelRoot, { 0, 0, pw, ph - 90 * s }, 0x00000000);
+    {
+        Node sys = box(infoRoot, { 16 * s, ph - 280 * s, rw, 180 * s }, C_CARD, 14 * s);
+        infoText = label(sys, { 22 * s, 10 * s, rw - 44 * s, 160 * s }, "", 16, 0);
+        float ch = ph - 308 * s;
+        Node perf = box(infoRoot, { 16 * s, 16 * s, rw, ch }, C_CARD, 14 * s);
+        perfText = label(perf, { 22 * s, ch - 46 * s, rw - 44 * s, 34 * s }, "<b>Performance</b>", 16, 3);
+        float gx = 22 * s, gy = 20 * s, gw = rw - 44 * s;
+        graphH = ch - 90 * s;
+        graphBW = gw / HIST;
+        box(perf, { gx, gy + graphH * 60.f / 90.f, gw, 1.5f * s }, 0xFFFFFF26);   // лінія 60 FPS
+        for (int i = 0; i < HIST; i++) {
+            barH[i] = 3 * s;
+            barC[i] = C_TRACK_OFF;
+            bars[i] = box(perf, { gx + i * graphBW + graphBW * 0.14f, gy, graphBW * 0.72f, 3 * s }, C_TRACK_OFF, graphBW * 0.36f);
+        }
+    }
+    setActive(infoRoot, false);
+
+    // ---- вкладка Settings ----
+    setRoot = box(panelRoot, { 0, 0, pw, ph - 90 * s }, 0x00000000);
+    {
+        const float tw = 62 * s, th = 34 * s;
+        auto toggleCard = [&](Row& r, float y, const char* title, const char* sub, bool on) {
+            Rect rr = { 16 * s, y, rw, rh };
+            r.y = rr.y;
+            r.card = box(setRoot, rr, C_CARD, 14 * s);
+            r.stripe = box(r.card, { 10 * s, 24 * s, 4 * s, 48 * s }, C_STRIPE_OFF, 2 * s).img;
+            r.head = label(r.card, { 26 * s, 52 * s, rw - 26 * s - 96 * s, 34 * s }, std::string("<b>") + title + "</b>", 20, 3);
+            r.sub = label(r.card, { 26 * s, 8 * s, rw - 26 * s - 96 * s, 46 * s },
+                          std::string("<color=#B4BCCB>") + sub + "</color>", 15, 0);
+            r.track = box(r.card, { rw - 16 * s - tw, (rh - th) / 2, tw, th }, C_TRACK_OFF, th / 2);
+            r.knob = box(r.track, { 4 * s, 4 * s, 26 * s, 26 * s }, C_KNOB_OFF, 13 * s);
+            r.hit = { panX + rr.x, panY + rr.y, rr.w, rr.h };
+            r.tog = on ? 1.f : 0.f;
+            applyToggle(r);
+        };
+        toggleCard(fpsRow, ph - 192 * s, "FPS counter", "Show the frame rate in the top-left corner", fpsOn);
+        toggleCard(toastRow, ph - 298 * s, "Welcome message", "Show a short banner when the game starts", toastOn);
+
+        float sy = ph - 404 * s;
+        Node sc = box(setRoot, { 16 * s, sy, rw, rh }, C_CARD, 14 * s);
+        label(sc, { 22 * s, 56 * s, rw - 44 * s, 32 * s }, "<b>Interface size</b>", 20, 3);
+        static const char* sn[3] = { "Normal", "Compact", "Mini" };
+        for (int i = 0; i < 3; i++) {
+            Rect cr = { 22 * s + i * 116 * s, 12 * s, 108 * s, 38 * s };
+            sizeChip[i] = box(sc, cr, i == sizeIdx ? C_ACCENT : C_BTN, 19 * s);
+            sizeLbl[i] = label(sizeChip[i], { 0, 0, cr.w, cr.h * 1.05f }, sn[i], 15, 4, i == sizeIdx ? C_INK : C_DIM);
+            sizeHit[i] = { panX + 16 * s + cr.x, panY + sy + cr.y - 4 * s, cr.w, cr.h + 8 * s };
+        }
+
+        float ay = ph - 510 * s;
+        Node ac = box(setRoot, { 16 * s, ay, rw, rh }, C_CARD, 14 * s);
+        label(ac, { 22 * s, 56 * s, rw - 44 * s, 32 * s }, "<b>Accent color</b>", 20, 3);
+        themeRing = box(ac, { 22 * s + themeIdx * 54 * s - 4 * s, 8 * s, 46 * s, 46 * s }, 0xFFFFFFFF, 23 * s);
+        for (int i = 0; i < 5; i++) {
+            Rect dr = { 22 * s + i * 54 * s, 12 * s, 38 * s, 38 * s };
+            themeDot[i] = box(ac, dr, THEMES[i], 19 * s);
+            themeHit[i] = { panX + 16 * s + dr.x - 6 * s, panY + ay + dr.y - 6 * s, dr.w + 12 * s, dr.h + 12 * s };
+        }
+    }
+    setActive(setRoot, false);
+
+    // ---- лічильник FPS (зверху зліва) ----
+    fpsHolder = box(root, { mL, H - insT - 66 * s, 260 * s, 50 * s }, 0x00000000);
+    fpsLabel = label(fpsHolder, { 0, 0, 260 * s, 50 * s }, "", 24, 3, C_ACCENT);
+    {   // порожній прозорий блок не має перехоплювати дотики в грі
+        bool off = false;
+        void* a[] = { &off };
+        soft(kGraphic, "set_raycastTarget", 1, fpsHolder.img, a);
+    }
+    setActive(fpsHolder, fpsOn);
+
+    // ---- привітання ----
+    {
+        float tw = 400 * s, th = 56 * s;
+        toastX = (W - tw) / 2; toastY = H - mT - th;
+        toast = box(root, { toastX, toastY, tw, th }, 0x00000000);
+        toast.cg = addTo(toast.go, kCG, false);
+        box(toast, { 0, 0, tw, th }, C_ACCENT, th / 2);
+        box(toast, { 2.5f * s, 2.5f * s, tw - 5 * s, th - 5 * s }, 0x10131AFA, (th - 5 * s) / 2);
+        label(toast, { 0, 0, tw, th * 1.05f },
+              "<b>GGLoader</b>  <color=#8E97AA>\xC2\xB7</color>  " + std::to_string(mods.size()) + (mods.size() == 1 ? " mod loaded" : " mods loaded"), 19, 4);
+        setAlpha(toast, 0);
+        setActive(toast, false);
+    }
+    builtEpoch = epoch;
 
     refresh(true);
 
@@ -510,6 +758,7 @@ static bool inMainMenu() {
         player = invoke(mFind, nullptr, arg) ? 1 : 0;
     }
     bool menu = name == "MainMenu" || player == 0;
+    if (player != lastPlayer && lastPlayer != -1) epoch++;   // нова сцена: інтерфейс треба перебудувати
     if (name != lastScene || player != lastPlayer) {
         lastScene = name;
         lastPlayer = player;
@@ -531,6 +780,19 @@ static bool mouseDown() {
     return value<bool>(invoke(mMouseDown, nullptr, a));
 }
 
+static void setTab(int t) {
+    tab = t;
+    for (int i = 0; i < 3; i++) {
+        paint(tabNode[i].img, i == t ? C_ACCENT : C_BTN);
+        paint(tabLbl[i], i == t ? C_INK : C_DIM);
+    }
+    setActive(infoRoot, t == 1);
+    setActive(setRoot, t == 2);
+    if (t == 1) { setText(infoText, systemInfo()); updatePerf(); }
+    refresh(true);
+    rowsT = 0;
+}
+
 static void openPanel(bool v) {
     isOpen = v;
     if (v) rowsT = 0;
@@ -542,6 +804,24 @@ static void handleTap() {
     if (btnT > 0.5f && inside(btnHit, p.x, p.y)) { openPanel(!isOpen); return; }
     if (!isOpen) return;
     if (!inside(panelHit, p.x, p.y) || inside(closeHit, p.x, p.y)) { openPanel(false); return; }
+    for (int i = 0; i < 3; i++)
+        if (inside(tabHit[i], p.x, p.y)) { if (tab != i) setTab(i); return; }
+    if (tab == 1) return;
+    if (tab == 2) {
+        if (inside(fpsRow.hit, p.x, p.y)) { fpsOn = !fpsOn; setActive(fpsHolder, fpsOn); saveCfg(); return; }
+        if (inside(toastRow.hit, p.x, p.y)) { toastOn = !toastOn; saveCfg(); return; }
+        for (int i = 0; i < 3; i++)
+            if (inside(sizeHit[i], p.x, p.y)) {
+                if (sizeIdx != i) { sizeIdx = i; saveCfg(); pendingRebuild = true; }
+                return;
+            }
+        for (int i = 0; i < 5; i++)
+            if (inside(themeHit[i], p.x, p.y)) {
+                if (themeIdx != i) { themeIdx = i; saveCfg(); pendingRebuild = true; }
+                return;
+            }
+        return;
+    }
     if (pageCount() > 1) {
         if (inside(prevHit, p.x, p.y)) { page--; refresh(true); rowsT = 0; return; }
         if (inside(nextHit, p.x, p.y)) { page++; refresh(true); rowsT = 0; return; }
@@ -573,7 +853,16 @@ static void tick() {
             streak = 0;
             static int logs;
             if (logs++ < 40) LOG("ui: game %s", paused ? "paused" : "resumed");
-            if (paused && ready) { setActive(root, true); shown = true; }
+            if (paused && ready) {
+                if (builtEpoch != epoch || !alive(root.go)) {
+                    LOG("ui: rebuilding after scene change");
+                    destroyUI();
+                    build();
+                    if (failed) { LOG("ui: rebuild failed"); return; }
+                }
+                setActive(root, true);
+                shown = true;
+            }
             if (!paused) isOpen = false;
         }
     } else streak = 0;
@@ -584,6 +873,7 @@ static void tick() {
         if (failed) { LOG("ui: failed"); return; }
         ready = shown = true;
         LOG("ui: ready");
+        if (!toastDone) { toastDone = true; if (toastOn) toastT = 0; }
     }
     if (!shown) return;
 
@@ -592,12 +882,32 @@ static void tick() {
     clk::time_point t = clk::now();
     float dt = std::chrono::duration<float>(t - last).count();
     last = t;
+    float rawDt = dt;
     if (dt > 0.05f) dt = 0.05f;
+
+    // зміна теми чи розміру: перебудовуємо інтерфейс і повертаємо панель на місце
+    if (pendingRebuild) {
+        pendingRebuild = false;
+        int keepTab = tab;
+        bool keepOpen = isOpen;
+        destroyUI();
+        build();
+        if (failed) { LOG("ui: rebuild failed"); return; }
+        setActive(root, true);
+        shown = true;
+        btnT = 1;
+        setAlpha(btn, 1);
+        setPos(btn, btnX, btnY);
+        setTab(keepTab);
+        isOpen = keepOpen;
+        return;
+    }
 
     if (paused && mouseDown()) handleTap();
 
     float btnGoal = paused ? 1.f : 0.f, panGoal = (paused && isOpen) ? 1.f : 0.f;
     bool moving = false;
+    setActive(btn, paused || btnT > 0.001f);
     if (btnT != btnGoal) {
         btnT = approach(btnT, btnGoal, dt / (btnGoal > btnT ? 0.38f : 0.2f));
         setPos(btn, btnX + (1 - easeBack(btnT)) * 70 * s, btnY);
@@ -638,8 +948,46 @@ static void tick() {
             }
         }
     }
-    // після зникнення кнопки та панелі повністю вимикаємо весь Canvas
-    if (!paused && !moving && btnT == 0 && panT == 0) { setActive(root, false); shown = false; }
+    if (panT > 0 && tab == 2) {
+        Row* two[2] = { &fpsRow, &toastRow };
+        bool goals[2] = { fpsOn, toastOn };
+        for (int i = 0; i < 2; i++) {
+            float goal = goals[i] ? 1.f : 0.f;
+            if (two[i]->tog != goal) { two[i]->tog = approach(two[i]->tog, goal, dt * 7.f); applyToggle(*two[i]); moving = true; }
+        }
+    }
+
+    // вимірювання FPS (кожні 0.25 с): лічильник, графік
+    {
+        static float acc, frames;
+        if (rawDt < 0.5f) { acc += rawDt; frames += 1; }
+        if (acc >= 0.25f) {
+            curFps = frames / acc;
+            acc = frames = 0;
+            memmove(hist, hist + 1, sizeof(float) * (HIST - 1));
+            hist[HIST - 1] = curFps;
+            if (histN < HIST) histN++;
+            if (fpsOn) {
+                const char* col = curFps >= 50 ? "#4ADE80" : curFps >= 30 ? "#FACC15" : "#F87171";
+                setText(fpsLabel, "<b><color=" + std::string(col) + ">" + std::to_string((int)lrintf(curFps)) + "</color></b> <color=#8E97AA>FPS</color>");
+            }
+            if (panT > 0.5f && tab == 1) updatePerf();
+        }
+    }
+
+    // привітання на початку: плавна поява, пауза, зникання
+    if (toastT >= 0) {
+        toastT += dt;
+        float a = toastT < 0.35f ? easeOut(toastT / 0.35f) : toastT < 3.6f ? 1.f : 1.f - clamp01((toastT - 3.6f) / 0.6f);
+        if (toastT == dt) setActive(toast, true);
+        setPos(toast, toastX, toastY + (1 - clamp01(toastT / 0.35f)) * 24 * s);
+        setAlpha(toast, a);
+        if (toastT >= 4.2f) { toastT = -1; setActive(toast, false); }
+        else moving = true;
+    }
+
+    // після зникнення кнопки та панелі вимикаємо весь Canvas (якщо лічильник FPS не потрібен)
+    if (!paused && !moving && btnT == 0 && panT == 0 && !fpsOn) { setActive(root, false); shown = false; }
 }
 
 }  // namespace ui

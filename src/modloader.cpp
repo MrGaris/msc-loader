@@ -284,7 +284,7 @@ static void boot() {
     mkdir((base + "/files").c_str(), 0770);
     logPath = base + "/files/ggloader.log";
     remove(logPath.c_str());
-    LOG("GGLoader v2.0 started");
+    LOG("GGLoader v2.1 started");
     void* h = nullptr;
     while (!(h = dlopen("libil2cpp.so", RTLD_NOLOAD | RTLD_NOW))) usleep(1000);
 #define SYM(v, s) *(void**)&v = dlsym(h, s); if (!v) { LOG("missing %s", s); return; }
